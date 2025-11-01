@@ -9,8 +9,12 @@ dependencies = [
     "torch",
     "torchaudio",
     "transformers",
+    "soundfile",
 ]
 
 [build-system]
 requires = ["setuptools>=61", "wheel"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["app", "main"]

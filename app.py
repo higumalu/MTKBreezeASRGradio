@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import uuid
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Dict, Generator, Iterable, List, Optional, Tuple
 
 import gradio as gr
+import numpy as np
+import soundfile as sf
 import torch
 import torchaudio
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
@@ -257,12 +260,134 @@ def ensure_model_loaded() -> BreezeASR:
     return asr_model
 
 
+def _needs_conversion(audio_path: str) -> bool:
+    """檢查音頻文件是否需要轉換格式。"""
+    ext = Path(audio_path).suffix.lower()
+    # torchaudio 通常可以直接處理的格式
+    supported_formats = {".wav", ".mp3", ".flac", ".ogg"}
+    return ext not in supported_formats
+
+
+def _convert_audio_with_ffmpeg(input_path: str, output_path: str) -> None:
+    """使用 ffmpeg 將音頻轉換為 WAV 格式。"""
+    # 確保路徑是字符串格式，處理中文路徑
+    input_str = str(input_path)
+    output_str = str(output_path)
+    
+    try:
+        # 使用 ffmpeg 轉換音頻為 WAV 格式
+        # -i: 輸入文件
+        # -y: 覆蓋輸出文件（如果存在）
+        # -acodec pcm_s16le: 使用 PCM 16-bit little-endian 編碼
+        # -ar 16000: 設置採樣率為 16000 Hz（目標採樣率）
+        # -ac 1: 轉換為單聲道
+        cmd = [
+            "ffmpeg",
+            "-i", input_str,
+            "-y",
+            "-acodec", "pcm_s16le",
+            "-ar", str(TARGET_SAMPLE_RATE),
+            "-ac", "1",
+            output_str,
+        ]
+        
+        # 執行轉換，捕獲錯誤輸出
+        subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+            text=False,  # 使用二進制模式以避免編碼問題
+        )
+    except subprocess.CalledProcessError as e:
+        error_msg = e.stderr.decode("utf-8", errors="ignore") if e.stderr else "未知錯誤"
+        raise RuntimeError(
+            f"ffmpeg 轉換失敗：{error_msg}\n"
+            "請確認系統已安裝 ffmpeg。下載地址：https://ffmpeg.org/download.html"
+        )
+    except FileNotFoundError:
+        raise RuntimeError(
+            "找不到 ffmpeg。請安裝 ffmpeg 並確保它在系統 PATH 中。\n"
+            "下載地址：https://ffmpeg.org/download.html"
+        )
+
+
+def _load_audio_with_fallback(audio_path: str) -> Tuple[torch.Tensor, int]:
+    """載入音頻文件，使用 torchaudio，如果失敗則使用 soundfile 作為後備。"""
+    audio_path_str = str(audio_path)
+    
+    # 首先嘗試使用 torchaudio
+    try:
+        waveform, sample_rate = torchaudio.load(audio_path_str)
+        return waveform, sample_rate
+    except Exception as torchaudio_error:
+        # 如果 torchaudio 失敗，使用 soundfile 作為後備方案
+        try:
+            data, sample_rate = sf.read(audio_path_str, dtype="float32", always_2d=True)
+            # soundfile 返回的是 numpy 數組，形狀為 (samples, channels)
+            # 需要轉換為 torch tensor，形狀為 (channels, samples)
+            # 使用 .T 轉置，確保格式與 torchaudio 一致
+            waveform = torch.from_numpy(data.T)
+            return waveform, sample_rate
+        except Exception as soundfile_error:
+            # 如果兩者都失敗，提供詳細的錯誤訊息
+            raise RuntimeError(
+                f"無法載入音頻文件。\n"
+                f"torchaudio 錯誤：{torchaudio_error}\n"
+                f"soundfile 錯誤：{soundfile_error}\n"
+                f"文件路徑：{audio_path_str}"
+            ) from soundfile_error
+
+
 def prepare_audio_file(audio_path: str, session: SessionArtifacts) -> Tuple[torch.Tensor, int]:
-    waveform, orig_sr = torchaudio.load(audio_path)
-    waveform = ensure_mono(waveform)
-    waveform = resample_audio(waveform, orig_sr, TARGET_SAMPLE_RATE)
-    save_audio(session.audio_path, waveform, TARGET_SAMPLE_RATE)
-    return waveform, TARGET_SAMPLE_RATE
+    """準備音頻文件，處理不支援的格式並載入為 tensor。"""
+    # 確保路徑是 Path 對象，處理中文路徑
+    audio_path_obj = Path(audio_path)
+    
+    # 檢查是否需要轉換格式
+    needs_convert = _needs_conversion(audio_path)
+    temp_wav_path: Optional[Path] = None
+    
+    try:
+        if needs_convert:
+            # 創建臨時 WAV 文件
+            temp_wav_path = session.chunk_dir / f"temp_convert_{uuid.uuid4().hex}.wav"
+            _convert_audio_with_ffmpeg(str(audio_path_obj), str(temp_wav_path))
+            load_path = temp_wav_path
+        else:
+            load_path = audio_path_obj
+        
+        # 嘗試載入音頻（使用後備方案）
+        try:
+            waveform, orig_sr = _load_audio_with_fallback(str(load_path))
+        except Exception as e:
+            # 如果載入失敗且原本不需要轉換，嘗試使用 ffmpeg 轉換後再載入
+            if not needs_convert:
+                temp_wav_path = session.chunk_dir / f"temp_convert_{uuid.uuid4().hex}.wav"
+                try:
+                    _convert_audio_with_ffmpeg(str(audio_path_obj), str(temp_wav_path))
+                    load_path = temp_wav_path
+                    waveform, orig_sr = _load_audio_with_fallback(str(load_path))
+                except Exception as convert_error:
+                    raise RuntimeError(
+                        f"無法載入音頻文件，轉換也失敗：{convert_error}\n"
+                        f"原始錯誤：{e}"
+                    ) from convert_error
+            else:
+                raise
+        
+        waveform = ensure_mono(waveform)
+        waveform = resample_audio(waveform, orig_sr, TARGET_SAMPLE_RATE)
+        save_audio(session.audio_path, waveform, TARGET_SAMPLE_RATE)
+        return waveform, TARGET_SAMPLE_RATE
+        
+    finally:
+        # 清理臨時轉換文件
+        if temp_wav_path and temp_wav_path.exists():
+            try:
+                temp_wav_path.unlink()
+            except Exception:
+                pass  # 忽略清理失敗
 
 
 def format_chunk_table(chunks: List[ChunkResult]) -> List[List[str]]:
