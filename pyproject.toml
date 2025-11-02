@@ -9,7 +9,13 @@ dependencies = [
     "torch",
     "torchaudio",
     "transformers",
+    "soundfile",
+    "imageio-ffmpeg",
+    "pydub",
 ]
+
+[tool.setuptools]
+py-modules = ["app"]
 
 [build-system]
 requires = ["setuptools>=61", "wheel"]

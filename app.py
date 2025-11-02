@@ -13,9 +13,13 @@ from pathlib import Path
 from typing import Dict, Generator, Iterable, List, Optional, Tuple
 
 import gradio as gr
+import numpy as np
+import os
 import torch
 import torchaudio
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+from pydub import AudioSegment
+import imageio_ffmpeg as ffmpeg
 
 
 TARGET_SAMPLE_RATE = 16_000
@@ -258,7 +262,45 @@ def ensure_model_loaded() -> BreezeASR:
 
 
 def prepare_audio_file(audio_path: str, session: SessionArtifacts) -> Tuple[torch.Tensor, int]:
-    waveform, orig_sr = torchaudio.load(audio_path)
+    audio_path_obj = Path(audio_path)
+    file_ext = audio_path_obj.suffix.lower()
+    
+    # 嘗試使用 torchaudio 載入（支援 WAV, FLAC 等）
+    try:
+        waveform, orig_sr = torchaudio.load(audio_path)
+    except (RuntimeError, Exception) as e:
+        # 如果 torchaudio 無法載入，使用 pydub + 內建 ffmpeg（不依賴系統安裝）
+        # imageio-ffmpeg 會自動提供 ffmpeg 二進制文件
+        try:
+            # 設置 pydub 使用 imageio-ffmpeg 提供的 ffmpeg（內建在專案中，不依賴系統）
+            ffmpeg_path = ffmpeg.get_ffmpeg_exe()
+            AudioSegment.converter = ffmpeg_path
+            AudioSegment.ffmpeg = ffmpeg_path
+            
+            # 使用 pydub 載入並轉換為 WAV（臨時檔案）
+            temp_wav = session.audio_path.parent / f"{session.session_id}_temp.wav"
+            
+            # 載入音訊（pydub 會使用內建的 ffmpeg）
+            audio = AudioSegment.from_file(audio_path)
+            
+            # 導出為 WAV 格式（確保格式相容）
+            audio.export(str(temp_wav), format="wav")
+            
+            # 使用 torchaudio 載入轉換後的 WAV 檔案
+            waveform, orig_sr = torchaudio.load(str(temp_wav))
+            
+            # 清理臨時檔案
+            temp_wav.unlink(missing_ok=True)
+            
+        except Exception as pydub_error:
+            # 如果轉換也失敗，提供清晰的錯誤訊息
+            raise ValueError(
+                f"無法載入音訊檔案格式 '{file_ext}'。\n\n"
+                f"原始錯誤：{str(e)}\n"
+                f"轉換錯誤：{str(pydub_error)}\n\n"
+                f"請嘗試將音訊轉換為 WAV 格式後再上傳。"
+            )
+    
     waveform = ensure_mono(waveform)
     waveform = resample_audio(waveform, orig_sr, TARGET_SAMPLE_RATE)
     save_audio(session.audio_path, waveform, TARGET_SAMPLE_RATE)
